@@ -32,6 +32,7 @@ type RetentionRule struct {
 
 type RetentionConfig struct {
 	Hourly   RetentionRule `yaml:"hourly"`
+	Daily    RetentionRule `yaml:"daily"`
 	Weekly   RetentionRule `yaml:"weekly"`
 	Monthly  RetentionRule `yaml:"monthly"`
 	Orphaned string        `yaml:"orphaned_backups,omitempty"`
@@ -82,9 +83,10 @@ func DefaultConfig() *Config {
 		Database:  DatabaseConfig{Path: "/var/lib/backupctl/backup.db"},
 		Scheduler: SchedulerConfig{MaxParallelJobs: 4},
 		Retention: RetentionConfig{
-			Hourly:  RetentionRule{Count: 10, Window: "12h"},
-			Weekly:  RetentionRule{Count: 1, Window: "168h"},
-			Monthly: RetentionRule{Count: 2, Window: "720h"},
+			Hourly:  RetentionRule{Count: 24, Window: "24h"},
+			Daily:   RetentionRule{Count: 14, Window: "336h"},
+			Weekly:  RetentionRule{Count: 8, Window: "1344h"},
+			Monthly: RetentionRule{Count: 12, Window: "8760h"},
 		},
 		Retry: RetryConfig{Attempts: 3, Delay: "30s"},
 	}
@@ -102,7 +104,9 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	var c Config
+	// Start from the default retention so that tiers missing in older
+	// configs (e.g. "daily") get sane values; explicit values override them.
+	c := Config{Retention: DefaultConfig().Retention}
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
@@ -133,6 +137,9 @@ func (c *Config) normalize() error {
 	}
 	if err := parse(&c.Retention.Hourly); err != nil {
 		return fmt.Errorf("retention.hourly.window: %w", err)
+	}
+	if err := parse(&c.Retention.Daily); err != nil {
+		return fmt.Errorf("retention.daily.window: %w", err)
 	}
 	if err := parse(&c.Retention.Weekly); err != nil {
 		return fmt.Errorf("retention.weekly.window: %w", err)
@@ -269,10 +276,10 @@ func (c *Config) Validate() error {
 	if c.Database.Path == "" {
 		return fmt.Errorf("database.path is required")
 	}
-	if c.Retention.Hourly.Count < 0 || c.Retention.Weekly.Count < 0 || c.Retention.Monthly.Count < 0 {
+	if c.Retention.Hourly.Count < 0 || c.Retention.Daily.Count < 0 || c.Retention.Weekly.Count < 0 || c.Retention.Monthly.Count < 0 {
 		return fmt.Errorf("retention counts must be >= 0")
 	}
-	if c.Retention.Hourly.Dur < 0 || c.Retention.Weekly.Dur < 0 || c.Retention.Monthly.Dur < 0 {
+	if c.Retention.Hourly.Dur < 0 || c.Retention.Daily.Dur < 0 || c.Retention.Weekly.Dur < 0 || c.Retention.Monthly.Dur < 0 {
 		return fmt.Errorf("retention windows must be >= 0")
 	}
 	seen := map[string]bool{}

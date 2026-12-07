@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"backupctl/internal/config"
@@ -115,19 +116,22 @@ func RunSetupWizard(cfgPath string) error {
 	c.Storage.Path = storagePath
 	c.Database.Path = dbPath
 	fmt.Println("--- Retention ---")
-	fmt.Println("Presets: hourly 10/12h, weekly 1/7d, monthly 2/30d. Press Enter for defaults.")
-	hc := prompt(r, "Hourly backups", "10")
-	hw := prompt(r, "Hourly window", "12h")
-	wc := prompt(r, "Weekly backups", "1")
-	ww := prompt(r, "Weekly window", "168h")
-	mc := prompt(r, "Monthly backups", "2")
-	mw := prompt(r, "Monthly window", "720h")
-	_ = hc
-	_ = hw
-	_ = wc
-	_ = ww
-	_ = mc
-	_ = mw
+	fmt.Println("Each tier keeps: hourly = N newest, daily/weekly/monthly = newest of each of the last N days/weeks/months.")
+	fmt.Println("Press Enter for defaults (hourly 24/24h, daily 14/14d, weekly 8/8w, monthly 12/12m).")
+	promptRule := func(name string, rule *config.RetentionRule) {
+		cnt := prompt(r, name+" backups to keep", strconv.Itoa(rule.Count))
+		win := prompt(r, name+" window", rule.Window)
+		if n, err := strconv.Atoi(strings.TrimSpace(cnt)); err == nil && n >= 0 {
+			rule.Count = n
+		}
+		if w := strings.TrimSpace(win); w != "" {
+			rule.Window = w
+		}
+	}
+	promptRule("Hourly", &c.Retention.Hourly)
+	promptRule("Daily", &c.Retention.Daily)
+	promptRule("Weekly", &c.Retention.Weekly)
+	promptRule("Monthly", &c.Retention.Monthly)
 	// server
 	fmt.Println("--- Add server ---")
 	fmt.Println("Where will backups run? 1) Remote server via SSH  2) This machine (local)")

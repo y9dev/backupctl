@@ -6,15 +6,18 @@ database:
 scheduler:
   max_parallel_jobs: 4
 retention:
-  hourly:
-    count: 10
-    window: 12h
-  weekly:
-    count: 1
-    window: 168h
-  monthly:
-    count: 2
-    window: 720h
+  hourly:            # N newest backups
+    count: 24
+    window: 24h
+  daily:             # newest backup of each of the last N days
+    count: 14
+    window: 336h
+  weekly:            # newest backup of each of the last N weeks
+    count: 8
+    window: 1344h
+  monthly:           # newest backup of each of the last N months
+    count: 12
+    window: 8760h
 timezone: ""
 retry:
   attempts: 3

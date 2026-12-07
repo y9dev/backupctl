@@ -1,6 +1,7 @@
 package retention
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -20,7 +21,8 @@ func fixedNow() time.Time {
 func defaultPolicy() Policy {
 	return Policy{
 		Hourly:  Rule{Count: 10, Window: 12 * time.Hour},
-		Weekly:  Rule{Count: 1, Window: 7 * 24 * time.Hour},
+		Daily:   Rule{Count: 3, Window: 7 * 24 * time.Hour},
+		Weekly:  Rule{Count: 2, Window: 14 * 24 * time.Hour},
 		Monthly: Rule{Count: 2, Window: 30 * 24 * time.Hour},
 	}
 }
@@ -45,20 +47,19 @@ func TestRotation_HourlyExactWithFixedNow(t *testing.T) {
 	bs := mkHourly(20, now)
 	keep := Select(bs, defaultPolicy(), now)
 
-	// 10 hourly (IDs 1..10, ages 0..9h) + weekly daily rep (ID 11, Oct 3
-	// leftover past the hourly count) + monthly rep (ID 12, next Oct
-	// leftover). IDs 13..20 are older dups of covered day/month buckets.
-	if len(keep) != 12 {
-		t.Fatalf("expected exactly 12 kept, got %d: %v", len(keep), keep)
+	// 10 hourly (IDs 1..10) + the newest backup of the previous day (ID 14,
+	// Oct 2 23:00). IDs 11..13 are today's leftovers (day bucket already
+	// covered by hourly) and 15..20 are older dups of Oct 2.
+	want := map[int64]bool{14: true}
+	for i := int64(1); i <= 10; i++ {
+		want[i] = true
 	}
-	for i := 1; i <= 12; i++ {
-		if !keep[int64(i)] {
-			t.Fatalf("backup %d must be kept", i)
-		}
+	if len(keep) != len(want) {
+		t.Fatalf("expected exactly %d kept, got %d: %v", len(want), len(keep), keep)
 	}
-	for i := 13; i <= 20; i++ {
-		if keep[int64(i)] {
-			t.Fatalf("backup %d must be rotated out (deleted)", i)
+	for id := range want {
+		if !keep[id] {
+			t.Fatalf("backup %d must be kept", id)
 		}
 	}
 }
@@ -81,35 +82,57 @@ func TestRotation_WindowBoundaryInclusive(t *testing.T) {
 	}
 }
 
-// 3. Weekly tier keeps one representative per calendar day beyond the
-// hourly window (GFS buckets), up to Count most recent days.
-func TestRotation_WeeklyUnionBeyondHourly(t *testing.T) {
+// 3. Daily tier keeps the newest backup of each of the last Count days,
+// beyond the hourly window.
+func TestRotation_DailyUnionBeyondHourly(t *testing.T) {
 	now := fixedNow()
 	p := Policy{
-		Hourly:  Rule{Count: 1, Window: 12 * time.Hour},
-		Weekly:  Rule{Count: 2, Window: 7 * 24 * time.Hour},
-		Monthly: Rule{Count: 0, Window: 0},
+		Hourly: Rule{Count: 1, Window: 12 * time.Hour},
+		Daily:  Rule{Count: 3, Window: 7 * 24 * time.Hour},
 	}
 	bs := []models.Backup{
-		{ID: 1, CreatedAt: now.Add(-time.Hour)},      // inside hourly
-		{ID: 2, CreatedAt: now.Add(-20 * time.Hour)}, // outside hourly, daily rep day 1
-		{ID: 3, CreatedAt: now.Add(-3 * 24 * time.Hour)}, // daily rep day 2
-		{ID: 4, CreatedAt: now.Add(-10 * 24 * time.Hour)}, // outside all
+		{ID: 1, CreatedAt: now.Add(-time.Hour)},           // Oct 3, hourly
+		{ID: 2, CreatedAt: now.Add(-20 * time.Hour)},      // Oct 2, daily rep
+		{ID: 3, CreatedAt: now.Add(-3 * 24 * time.Hour)},  // Sep 30, daily rep
+		{ID: 4, CreatedAt: now.Add(-10 * 24 * time.Hour)}, // outside window
+		{ID: 5, CreatedAt: now.Add(-21 * time.Hour)},      // Oct 2 older dup
 	}
 	keep := Select(bs, p, now)
-	// hourly keeps {1}; weekly keeps newest-per-day for the 2 most recent
-	// days with unprotected backups = {2, 3}; union = {1,2,3}.
-	if !keep[1] {
-		t.Fatal("ID 1 (hourly) must be kept")
+	for _, id := range []int64{1, 2, 3} {
+		if !keep[id] {
+			t.Fatalf("ID %d must be kept, got %v", id, keepIDs(keep))
+		}
 	}
-	if !keep[2] {
-		t.Fatal("ID 2 must be kept as daily representative despite being outside hourly window")
+	if keep[4] || keep[5] {
+		t.Fatalf("IDs 4 (outside window) and 5 (same-day dup) must be deleted, got %v", keepIDs(keep))
 	}
-	if !keep[3] {
-		t.Fatal("ID 3 must be kept as second daily representative (count=2)")
+}
+
+// 3b. Weekly tier keeps the newest backup of each of the last Count ISO weeks.
+func TestRotation_WeeklyOnePerWeek(t *testing.T) {
+	now := fixedNow() // Sat 2026-10-03, ISO week 40
+	p := Policy{
+		Hourly: Rule{Count: 1, Window: time.Hour},
+		Weekly: Rule{Count: 3, Window: 30 * 24 * time.Hour},
 	}
-	if keep[4] {
-		t.Fatal("ID 4 outside all windows must be deleted")
+	bs := []models.Backup{
+		{ID: 1, CreatedAt: now},
+		{ID: 2, CreatedAt: now.Add(-2 * 24 * time.Hour)},  // Oct 1, week 40 (dup of week bucket)
+		{ID: 3, CreatedAt: now.Add(-8 * 24 * time.Hour)},  // Sep 25, week 39
+		{ID: 4, CreatedAt: now.Add(-9 * 24 * time.Hour)},  // Sep 24, week 39 older dup
+		{ID: 5, CreatedAt: now.Add(-15 * 24 * time.Hour)}, // Sep 18, week 38
+		{ID: 6, CreatedAt: now.Add(-22 * 24 * time.Hour)}, // Sep 11, week 37, over count
+	}
+	keep := Select(bs, p, now)
+	for _, id := range []int64{1, 3, 5} {
+		if !keep[id] {
+			t.Fatalf("ID %d must be kept, got %v", id, keepIDs(keep))
+		}
+	}
+	for _, id := range []int64{2, 4, 6} {
+		if keep[id] {
+			t.Fatalf("ID %d must be deleted, got %v", id, keepIDs(keep))
+		}
 	}
 }
 
@@ -231,28 +254,28 @@ func TestRotation_GFSSpreadKeepsDailyAndMonthly(t *testing.T) {
 
 	keep := Select(bs, defaultPolicy(), now)
 
-	// 10 hourly + 1 daily (Oct 2) + 2 monthly (Oct 1, Sep 30).
-	if len(keep) != 13 {
-		t.Fatalf("expected 13 kept (10 hourly + 1 daily + 2 monthly), got %d: %v", len(keep), keepIDs(keep))
+	// 10 hourly + daily reps Oct 2 (11) and Oct 1 (12) + weekly rep of ISO
+	// week 38 (15) + monthly rep of September (14).
+	if len(keep) != 14 {
+		t.Fatalf("expected 14 kept, got %d: %v", len(keep), keepIDs(keep))
 	}
 	for i := 1; i <= 10; i++ {
 		if !keep[int64(i)] {
 			t.Fatalf("hourly backup %d must be kept", i)
 		}
 	}
-	for _, id := range []int64{11, 12, 14} {
+	for _, id := range []int64{11, 12, 14, 15} {
 		if !keep[id] {
-			t.Fatalf("representative backup %d must be kept (daily/monthly spread)", id)
+			t.Fatalf("representative backup %d must be kept (daily/weekly/monthly spread)", id)
 		}
 	}
-	// Same-day duplicate deleted even though NEWER than kept monthly rep 14:
-	// bucketing, not prefix-keeping.
+	// Same-day duplicate deleted: bucketing, not prefix-keeping.
 	if keep[13] {
 		t.Fatal("backup 13 (older dup of Oct 1) must be deleted, newest-per-day wins")
 	}
-	for _, id := range []int64{15, 16, 17} {
+	for _, id := range []int64{16, 17} {
 		if keep[id] {
-			t.Fatalf("backup %d must be deleted (month quota filled / outside window)", id)
+			t.Fatalf("backup %d must be deleted (quota filled / outside window)", id)
 		}
 	}
 }
@@ -436,5 +459,58 @@ func TestRotation_TimeTravelAgesOut(t *testing.T) {
 	}
 	if !fileExists(newPath) {
 		t.Fatal("fresh backup file must remain")
+	}
+}
+
+// 13. Regression for "only today's backups exist": simulate the daemon
+// (hourly cron, retention after every backup) with the default policy and
+// check that the history actually builds up.
+func TestRotation_HourlyCronBuildsHistory(t *testing.T) {
+	p := Policy{
+		Hourly:  Rule{Count: 24, Window: 24 * time.Hour},
+		Daily:   Rule{Count: 14, Window: 14 * 24 * time.Hour},
+		Weekly:  Rule{Count: 8, Window: 8 * 7 * 24 * time.Hour},
+		Monthly: Rule{Count: 12, Window: 365 * 24 * time.Hour},
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := now.Add(120 * 24 * time.Hour)
+	var all []models.Backup
+	var id int64
+	for ; !now.After(end); now = now.Add(time.Hour) {
+		id++
+		all = append(all, models.Backup{ID: id, CreatedAt: now})
+		keep := Select(all, p, now)
+		next := all[:0:0]
+		for _, b := range all {
+			if keep[b.ID] {
+				next = append(next, b)
+			}
+		}
+		all = next
+	}
+	now = now.Add(-time.Hour)
+
+	days, weeks, months := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, b := range all {
+		d := b.CreatedAt.UTC()
+		days[d.Format("2006-01-02")] = true
+		y, w := d.ISOWeek()
+		weeks[fmt.Sprintf("%d-%d", y, w)] = true
+		months[d.Format("2006-01")] = true
+	}
+	for i := 0; i < 14; i++ {
+		day := now.Add(-time.Duration(i) * 24 * time.Hour).Format("2006-01-02")
+		if !days[day] {
+			t.Errorf("no backup for day %s (last 14 days must all be present)", day)
+		}
+	}
+	if len(weeks) < 8 {
+		t.Errorf("expected backups in at least 8 distinct weeks, got %d", len(weeks))
+	}
+	if len(months) < 4 {
+		t.Errorf("expected backups in at least 4 distinct months (Jan-Apr), got %d: %v", len(months), months)
+	}
+	if len(all) > 24+14+8+12+4 {
+		t.Errorf("too many survivors (%d): rotation is not pruning", len(all))
 	}
 }

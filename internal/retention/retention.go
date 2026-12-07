@@ -1,6 +1,7 @@
 package retention
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"sort"
@@ -17,6 +18,7 @@ type Rule struct {
 
 type Policy struct {
 	Hourly  Rule
+	Daily   Rule
 	Weekly  Rule
 	Monthly Rule
 }
@@ -30,18 +32,23 @@ type Result struct {
 // Overridden in tests to freeze/drive time deterministically.
 var NowFunc = func() time.Time { return time.Now().UTC() }
 
-// Select determines protected backups (GFS rotation).
+// Select determines protected backups (GFS rotation). Backups are examined
+// newest-first and all times are UTC.
 //
-//   - Hourly: Count newest backups within Window.
-//   - Weekly: up to Count backups within Window, newest one per calendar
-//     day (UTC), skipping hourly-kept ones — the "daily" spread.
-//   - Monthly: up to Count backups within Window, newest one per calendar
-//     month (UTC), skipping hourly- and weekly-kept ones.
+//   - Hourly:  Count newest backups within Window.
+//   - Daily:   newest backup of each of the last Count calendar days that
+//     have backups, within Window.
+//   - Weekly:  newest backup of each of the last Count ISO weeks that have
+//     backups, within Window.
+//   - Monthly: newest backup of each of the last Count calendar months that
+//     have backups, within Window.
 //
-// The union is kept. Plain "N newest in window" per tier would make
-// weekly/monthly dead config whenever their counts are below the hourly
-// count (they'd only re-protect the same newest backups); bucketing is
-// what actually preserves daily/monthly representatives.
+// A bucket already represented by a backup kept by an earlier tier (for
+// example today, covered by the hourly tier) still counts toward Count, so
+// "daily: 14" means the last 14 days, not 14 extra copies. The union of all
+// tiers is kept. Since retention runs after every backup and deletes for good,
+// a bucket that is not protected on a given run is lost forever, which is why
+// each bucket must be claimed by its newest backup.
 func Select(backups []models.Backup, p Policy, now time.Time) (keep map[int64]bool) {
 	keep = map[int64]bool{}
 	if len(backups) == 0 {
@@ -65,32 +72,32 @@ func Select(backups []models.Backup, p Policy, now time.Time) (keep map[int64]bo
 	if p.Hourly.Count > 0 {
 		n := 0
 		for _, b := range sorted {
+			if n >= p.Hourly.Count {
+				break
+			}
 			if inWindow(b, p.Hourly.Window) {
-				if n < p.Hourly.Count {
-					keep[b.ID] = true
-					n++
-				}
+				keep[b.ID] = true
+				n++
 			}
 		}
 	}
 
-	// Tiers 2-3: newest per time bucket within window, skipping kept.
-	dayKey := func(b models.Backup) string {
-		t := b.CreatedAt.UTC()
-		return t.Format("2006-01-02")
+	dayKey := func(b models.Backup) string { return b.CreatedAt.UTC().Format("2006-01-02") }
+	weekKey := func(b models.Backup) string {
+		y, w := b.CreatedAt.UTC().ISOWeek()
+		return fmt.Sprintf("%d-W%02d", y, w)
 	}
-	monthKey := func(b models.Backup) string {
-		t := b.CreatedAt.UTC()
-		return t.Format("2006-01")
-	}
-	perBucket := func(window time.Duration, count int, key func(models.Backup) string) {
-		if count <= 0 {
+	monthKey := func(b models.Backup) string { return b.CreatedAt.UTC().Format("2006-01") }
+
+	// Tiers 2-4: the newest backup of each time bucket. Buckets already
+	// represented by a kept backup count toward the quota.
+	perBucket := func(r Rule, key func(models.Backup) string) {
+		if r.Count <= 0 {
 			return
 		}
 		seen := map[string]bool{}
-		buckets := 0
 		for _, b := range sorted {
-			if keep[b.ID] || !inWindow(b, window) {
+			if !inWindow(b, r.Window) {
 				continue
 			}
 			k := key(b)
@@ -99,17 +106,17 @@ func Select(backups []models.Backup, p Policy, now time.Time) (keep map[int64]bo
 			}
 			seen[k] = true
 			keep[b.ID] = true
-			buckets++
-			if buckets >= count {
+			if len(seen) >= r.Count {
 				break
 			}
 		}
 	}
-	perBucket(p.Weekly.Window, p.Weekly.Count, dayKey)
-	perBucket(p.Monthly.Window, p.Monthly.Count, monthKey)
-	// Edge: if total backups fewer than protection, Select naturally keeps subset;
-	// but always keep the newest one to avoid deleting everything.
-	if len(keep) == 0 && len(sorted) > 0 {
+	perBucket(p.Daily, dayKey)
+	perBucket(p.Weekly, weekKey)
+	perBucket(p.Monthly, monthKey)
+
+	// Never delete everything: always keep the newest one.
+	if len(keep) == 0 {
 		keep[sorted[0].ID] = true
 	}
 	return keep

@@ -236,6 +236,7 @@ func (s *Scheduler) RunJob(ctx context.Context, jobID int64) error {
 	// retention after success
 	pol := retention.Policy{
 		Hourly:  retention.Rule{Count: s.cfg.Retention.Hourly.Count, Window: s.cfg.Retention.Hourly.Dur},
+		Daily:   retention.Rule{Count: s.cfg.Retention.Daily.Count, Window: s.cfg.Retention.Daily.Dur},
 		Weekly:  retention.Rule{Count: s.cfg.Retention.Weekly.Count, Window: s.cfg.Retention.Weekly.Dur},
 		Monthly: retention.Rule{Count: s.cfg.Retention.Monthly.Count, Window: s.cfg.Retention.Monthly.Dur},
 	}

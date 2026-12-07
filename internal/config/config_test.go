@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeTmp(t *testing.T, content string) string {
@@ -135,5 +136,24 @@ servers:
 	os.WriteFile(p, []byte(y), 0o600)
 	if _, err := Load(p); err == nil {
 		t.Fatal("expected provider error")
+	}
+}
+
+func TestLoadAppliesRetentionDefaultsForMissingTiers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.yaml")
+	y := "storage: {path: " + filepath.ToSlash(dir) + "}\ndatabase: {path: " + filepath.ToSlash(dir) + "/b.db}\nretention:\n  weekly: {count: 3, window: 504h}\n"
+	if err := os.WriteFile(path, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Retention.Daily.Count != 14 || c.Retention.Daily.Dur != 336*time.Hour {
+		t.Fatalf("missing daily tier must default to 14/336h, got %+v", c.Retention.Daily)
+	}
+	if c.Retention.Weekly.Count != 3 || c.Retention.Weekly.Dur != 504*time.Hour {
+		t.Fatalf("explicit weekly must override defaults, got %+v", c.Retention.Weekly)
 	}
 }

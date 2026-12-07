@@ -533,6 +533,7 @@ func retentionCmd() *cobra.Command {
 		jobs, _ := db.ListJobs(0)
 		pol := retention.Policy{
 			Hourly:  retention.Rule{Count: c.Retention.Hourly.Count, Window: c.Retention.Hourly.Dur},
+			Daily:   retention.Rule{Count: c.Retention.Daily.Count, Window: c.Retention.Daily.Dur},
 			Weekly:  retention.Rule{Count: c.Retention.Weekly.Count, Window: c.Retention.Weekly.Dur},
 			Monthly: retention.Rule{Count: c.Retention.Monthly.Count, Window: c.Retention.Monthly.Dur},
 		}
